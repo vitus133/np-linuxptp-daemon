@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -88,7 +89,8 @@ type ptpProcess struct {
 	ifaces              config.IFaces
 	depProcess          []process.Process // these are list of dependent process which needs to be started/stopped if the parent process is starts/stops
 	nodeProfile         *ptpv1.PtpProfile
-	hasCollectedMetrics bool
+	hasCollectedMetrics atomic.Bool
+	done                chan struct{}
 
 	dn *Daemon
 	pm *plugin.PluginManager
@@ -380,13 +382,18 @@ func (p *ptpProcess) Start(ctx context.Context) error {
 		q.generation, q.ctx = result.Generation, ctx
 		q.mu.Unlock()
 	}
-	p.run()
+	p.execMutex.Lock()
+	p.done = make(chan struct{})
+	done := p.done
+	p.execMutex.Unlock()
+	p.run(done)
 	return nil
 }
 
-func (p *ptpProcess) run() {
+func (p *ptpProcess) run(done chan struct{}) {
 	p.wg.Add(1)
 	go func() {
+		defer close(done)
 		defer func() {
 			// Mark run as complete then wait for all the other go routines.
 			p.wg.Done()
@@ -471,7 +478,7 @@ func (p *ptpProcess) processPTPMetrics(output string) {
 		p.processSynceEvents(logEntry)
 	} else {
 		configName, source, ptpOffset, clockState, iface := extractMetrics(p.messageTag, p.name, p.ifaces, output)
-		p.hasCollectedMetrics = true
+		p.hasCollectedMetrics.Store(true)
 		p.offset = ptpOffset
 		if iface != "" { // for ptp4l/phc2sys this function only update metrics
 			var nmeaLocked *bool
@@ -534,6 +541,15 @@ func (p *ptpProcess) Stop() error {
 		glog.Infof("not Sending TERM to (%s) which is nil", p.name)
 	}
 	return nil
+}
+
+func (p *ptpProcess) wait() {
+	p.execMutex.RLock()
+	done := p.done
+	p.execMutex.RUnlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // func (p *ptpProcess) MonitorEvent(offset float64, clockState string) {

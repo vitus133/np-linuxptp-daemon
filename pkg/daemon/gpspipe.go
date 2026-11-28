@@ -144,7 +144,7 @@ func (gp *GpsPipe) Stop() error {
 	if stopCh != nil {
 		close(stopCh)
 	}
-	if cmd != nil {
+	if cmd != nil && st != process.Starting {
 		glog.Infof("Sending TERM to (%s) PID: %d", gp.name, cmd.Pid())
 		signalErr := cmd.Signal(syscall.SIGTERM)
 		if signalErr != nil {

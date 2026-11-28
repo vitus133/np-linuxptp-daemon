@@ -85,6 +85,29 @@ func TestLinkLiveMessages(t *testing.T) {
 	assert.Equal(t, GNSSSynchronized, msg.Values.(GNSSStateValue).State)
 }
 
+func TestLinkClearsPeerBeforeSnapshot(t *testing.T) {
+	cache := NewCache(4)
+	cache.Send(Message{Type: TypePTPState, Profile: "ptp4l.0.config", Values: StateValue{State: StateLocked}})
+	<-cache.outCh
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	link, remote := newTestLink(cache)
+	defer remote.Close()
+	link.ClearPeerOnConnect()
+	go link.Run(ctx)
+
+	scanner := bufio.NewScanner(remote)
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	require.True(t, scanner.Scan())
+	var msg Message
+	require.NoError(t, json.Unmarshal(scanner.Bytes(), &msg))
+	assert.Equal(t, TypeCacheClear, msg.Type)
+	require.NoError(t, Transmit(remote, Message{Version: Version, Type: TypeStatusRequest}))
+	require.True(t, scanner.Scan())
+	require.NoError(t, json.Unmarshal(scanner.Bytes(), &msg))
+	assert.Equal(t, TypePTPState, msg.Type)
+}
+
 func TestLinkShutdown(t *testing.T) {
 	cache := NewCache(64)
 

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -86,6 +87,10 @@ func (cp *cliParams) debugPrint() {
 }
 
 func main() {
+	supervised := os.Getenv("PTP_SUPERVISED") == "1"
+	if supervised {
+		syscall.CloseOnExec(3)
+	}
 	commit := os.Getenv("SOURCE_GIT_COMMIT")
 	if commit == "" {
 		commit = GitCommit
@@ -128,12 +133,21 @@ func main() {
 	}
 
 	stopCh := make(chan struct{})
-	defer close(stopCh)
+	var daemonDone <-chan struct{}
+	defer func() {
+		close(stopCh)
+		if supervised && daemonDone != nil {
+			<-daemonDone
+		}
+	}()
 
 	ptpConfUpdate, err := daemon.NewLinuxPTPConfUpdate()
 	if err != nil {
 		glog.Errorf("failed to create a ptp config update: %v", err)
 		return
+	}
+	if supervised {
+		ptpConfUpdate.EnableSupervisor()
 	}
 
 	var labelErr error
@@ -186,7 +200,17 @@ func main() {
 		cp.pmcPollInterval,
 		tracker,
 	)
-	go daemonInstance.Run(context.TODO())
+	done := make(chan struct{})
+	daemonDone = done
+	go func() {
+		code := daemonInstance.Run(context.TODO())
+		if code != 0 {
+			lm.Stop()
+			glog.Flush()
+			os.Exit(code)
+		}
+		close(done)
+	}()
 
 	tickerPull := time.NewTicker(time.Second * time.Duration(cp.updateInterval))
 	defer tickerPull.Stop()
@@ -210,6 +234,12 @@ func main() {
 			runHybridMode(cfg, cp, nodeName, ptpConfUpdate, daemonInstance, ptpClient, nodeName, &hwconfigs, &refreshNodePtpDevice, tickerPull, sigCh, closeProcessManager)
 		}
 	} else {
+		if supervised {
+			if err := bootstrapSupervisedWorker(nil, cp, nodeName, ptpConfUpdate, daemonInstance); err != nil {
+				glog.Errorf("initial profile apply failed: %v", err)
+				return
+			}
+		}
 		runLegacyMode(cp, nodeName, ptpConfUpdate, ptpClient, nodeName, &hwconfigs, &refreshNodePtpDevice, tickerPull, sigCh, closeProcessManager)
 	}
 }
@@ -318,6 +348,12 @@ func runFullControllerMode(cfg *rest.Config, cp *cliParams, nodeName string, ptp
 	}
 	defer cmSetup.mgrCancel()
 
+	if os.Getenv("PTP_SUPERVISED") == "1" {
+		if err := bootstrapSupervisedWorker(cmSetup, cp, nodeName, ptpConfUpdate, daemonInstance); err != nil {
+			glog.Errorf("initial controller reconciliation failed: %v", err)
+			return
+		}
+	}
 	// Trigger initial reconciliation by listing all PtpConfigs
 	go func() {
 		time.Sleep(2 * time.Second) // Give controller time to start
@@ -367,6 +403,12 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 		return
 	}
 	defer cmSetup.mgrCancel()
+	if os.Getenv("PTP_SUPERVISED") == "1" {
+		if err := bootstrapSupervisedWorker(cmSetup, cp, nodeName, ptpConfUpdate, daemonInstance); err != nil {
+			glog.Errorf("initial controller reconciliation failed: %v", err)
+			return
+		}
+	}
 
 	for {
 		select {
@@ -395,6 +437,44 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 			return
 		}
 	}
+}
+
+func bootstrapSupervisedWorker(cm *controllerManagerSetup, cp *cliParams, nodeName string, updates *daemon.LinuxPTPConfUpdate, dn *daemon.Daemon) error {
+	parent := context.Background()
+	if cm != nil {
+		parent = cm.mgrCtx
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	if cm != nil && !cm.mgr.GetCache().WaitForCacheSync(ctx) {
+		return fmt.Errorf("controller cache did not sync: %w", ctx.Err())
+	}
+	if cm != nil && cp.enablePtpConfigController {
+		// shortcut: unqualified full-controller profile names may not match HardwareConfig; qualify them before production.
+		r := &controller.PtpConfigReconciler{Client: cm.mgr.GetClient(), Scheme: cm.mgr.GetScheme(), NodeName: nodeName, ConfigUpdate: updates}
+		if _, err := r.Reconcile(ctx, ctrl.Request{}); err != nil {
+			return err
+		}
+	} else if err := readAndUpdatePtpConfigFromFile(cp.profileDir, nodeName, updates); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for ctx.Err() == nil {
+		dn.PrepareSupervisedHardware()
+		if cm != nil {
+			result, err := cm.hwConfigReconciler.Reconcile(ctx, ctrl.Request{})
+			if err != nil {
+				return err
+			}
+			if result.Requeue || result.RequeueAfter > 0 {
+				return fmt.Errorf("hardware configuration reconciliation requested a retry")
+			}
+		}
+		stable, err := dn.StartSupervisedIfStable()
+		if err != nil || stable {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // runLegacyMode runs in legacy file-based mode without any controllers

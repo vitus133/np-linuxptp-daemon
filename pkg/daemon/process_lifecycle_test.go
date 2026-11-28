@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,6 +183,31 @@ func TestPtpProcessStopBeforeCmdStart(t *testing.T) {
 	case <-p.stopCh:
 	default:
 		t.Fatal("stopCh should be closed")
+	}
+}
+
+func TestGPSProcessesStopWhileStarting(t *testing.T) {
+	for _, name := range []string{"gpsd", "gpspipe"} {
+		t.Run(name, func(t *testing.T) {
+			cmd := newBlockingStartCmd()
+			var p process.Process
+			if name == "gpsd" {
+				gpsd := NewTestGpsdProcess("", "", "", make(chan event.Event, 4), cmd)
+				gpsd.setState(process.Dead) // no GNSS monitor needed for this lifecycle test
+				p = gpsd
+			} else {
+				p = NewTestGpsPipeProcess("", make(chan event.Event, 4), cmd, filepath.Join(t.TempDir(), "gpspipe"), "")
+			}
+			require.NoError(t, p.Start(context.Background()))
+			<-cmd.startCalled
+			stopped := make(chan error, 1)
+			go func() { stopped <- p.Stop() }()
+			waitProcessState(t, p, process.Stopping)
+			require.False(t, cmd.calledEarly.Load())
+			close(cmd.startRelease)
+			require.NoError(t, <-stopped)
+			require.False(t, cmd.calledEarly.Load())
+		})
 	}
 }
 

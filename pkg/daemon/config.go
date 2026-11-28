@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/network"
@@ -36,16 +37,42 @@ var cliArgsSlaveFlagsRegex = regexp.MustCompile(`--(slaveOnly|clientOnly)(\s+1|=
 // and contains linuxPTP conf to be updated. It's rendered
 // and passed to linuxptp instance by daemon.
 type LinuxPTPConfUpdate struct {
+	mu                     sync.Mutex
+	supervised             bool
+	dirty                  bool
 	UpdateCh               chan bool
 	NodeProfiles           []ptpv1.PtpProfile
 	appliedNodeProfileJSON []byte
 	defaultPTP4lConfig     []byte
 }
 
+// EnableSupervisor coalesces startup notifications until the initial run is ready.
+func (l *LinuxPTPConfUpdate) EnableSupervisor() {
+	l.mu.Lock()
+	l.supervised = true
+	l.mu.Unlock()
+}
+
+// notifySupervisor is called with mu held; a pending notification already covers newer changes.
+func (l *LinuxPTPConfUpdate) notifySupervisor() {
+	l.dirty = true
+	select {
+	case l.UpdateCh <- true:
+	default:
+	}
+}
+
 // TriggerRestartForHardwareChange implements HardwareConfigRestartTrigger interface
 // This triggers the same restart mechanism used for PtpConfig changes
 func (l *LinuxPTPConfUpdate) TriggerRestartForHardwareChange() error {
 	glog.Info("Triggering PTP restart due to hardware configuration change")
+	l.mu.Lock()
+	if l.supervised {
+		l.notifySupervisor()
+		l.mu.Unlock()
+		return nil
+	}
+	l.mu.Unlock()
 
 	// Send the same signal that PtpConfig changes use
 	select {
@@ -65,6 +92,8 @@ func (l *LinuxPTPConfUpdate) TriggerRestartForHardwareChange() error {
 // GetCurrentPTPProfiles implements HardwareConfigRestartTrigger interface
 // Returns the names of currently active PTP profiles
 func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.NodeProfiles == nil {
 		return []string{}
 	}
@@ -171,9 +200,11 @@ func NewLinuxPTPConfUpdate() (*LinuxPTPConfUpdate, error) {
 // If ptpAuthUpdated is true, the configuration will be reapplied even if the JSON hasn't changed.
 // This is used when security files (sa_file) have been updated and PTP processes need to restart.
 func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdated bool) error {
+	l.mu.Lock()
 	jsonChanged := !bytes.Equal(l.appliedNodeProfileJSON, nodeProfilesJSON)
 
 	if !jsonChanged && !ptpAuthUpdated {
+		l.mu.Unlock()
 		glog.Info("UpdateConfig: config unchanged, skipping update")
 		return nil
 	}
@@ -182,34 +213,36 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 		glog.Info("UpdateConfig: security files changed, forcing update")
 	}
 
-	if nodeProfiles, ok := tryToLoadConfig(nodeProfilesJSON); ok {
-		glog.Infof("load profiles: %d profiles loaded", len(nodeProfiles))
-		l.appliedNodeProfileJSON = nodeProfilesJSON
-		l.NodeProfiles = nodeProfiles
-		glog.Info("Sending update signal to daemon via UpdateCh")
-		l.UpdateCh <- true
-		glog.Info("Update signal sent successfully")
-
-		return nil
-	}
-
-	if nodeProfiles, ok := tryToLoadOldConfig(nodeProfilesJSON); ok {
+	nodeProfiles, ok := tryToLoadConfig(nodeProfilesJSON)
+	if !ok {
+		nodeProfiles, ok = tryToLoadOldConfig(nodeProfilesJSON)
+		if !ok {
+			l.mu.Unlock()
+			return fmt.Errorf("unable to load profile config")
+		}
 		// Support empty old config
 		// '{"name":null,"interface":null}'
 		if nodeProfiles[0].Name == nil || nodeProfiles[0].Interface == nil {
+			l.mu.Unlock()
 			glog.Infof("Skip no profile %+v", nodeProfiles[0])
 			return nil
 		}
-
 		glog.Info("load profiles using old method")
-		l.appliedNodeProfileJSON = nodeProfilesJSON
-		l.NodeProfiles = nodeProfiles
-		l.UpdateCh <- true
-
+	} else {
+		glog.Infof("load profiles: %d profiles loaded", len(nodeProfiles))
+	}
+	l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
+	l.NodeProfiles = nodeProfiles
+	if l.supervised {
+		l.notifySupervisor()
+		l.mu.Unlock()
 		return nil
 	}
-
-	return fmt.Errorf("unable to load profile config")
+	l.mu.Unlock()
+	glog.Info("Sending update signal to daemon via UpdateCh")
+	l.UpdateCh <- true
+	glog.Info("Update signal sent successfully")
+	return nil
 }
 
 // Try to load the multiple policy config

@@ -41,5 +41,6 @@ RUN ln -s /usr/bin/ubxtool /usr/local/bin/ubxtool
 
 
 COPY --from=builder /go/src/github.com/k8snetworkplumbingwg/linuxptp-daemon/bin/ptp /usr/local/bin/
+COPY --from=builder /go/src/github.com/k8snetworkplumbingwg/linuxptp-daemon/bin/ptp-worker /usr/local/bin/
 
 CMD ["/usr/local/bin/ptp"]

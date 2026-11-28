@@ -5,9 +5,12 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/daemon"
 	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -602,6 +605,70 @@ func TestReconcileMultipleConfigsInSequence(t *testing.T) {
 	diff2 := diffHardwareConfigs(firstChangeMap, secondChange)
 	shouldRestart2 := reconciler.checkIfChangedConfigsAffectActiveProfiles(diff2)
 	assert.False(t, shouldRestart2, "Should not restart when only config2 (not affecting active profile) changes")
+}
+
+type emptyHardwareListClient struct{ client.Client }
+
+func (emptyHardwareListClient) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	list.(*ptpv2alpha1.HardwareConfigList).Items = nil
+	return nil
+}
+
+type hardwareListClient struct {
+	client.Client
+	configs []ptpv2alpha1.HardwareConfig
+}
+
+func (c *hardwareListClient) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	list.(*ptpv2alpha1.HardwareConfigList).Items = c.configs
+	return nil
+}
+
+func (c *hardwareListClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	for i := range c.configs {
+		if c.configs[i].Name == key.Name {
+			*obj.(*ptpv2alpha1.HardwareConfig) = *c.configs[i].DeepCopy()
+			return nil
+		}
+	}
+	return errors.New("hardware config not found")
+}
+
+func TestSupervisedInitialHardwareReconciliationDoesNotRepeat(t *testing.T) {
+	updates := &daemon.LinuxPTPConfUpdate{UpdateCh: make(chan bool, 10)}
+	updates.EnableSupervisor()
+	require.NoError(t, updates.UpdateConfig([]byte(`[{"name":"ptpconfig_active-profile"}]`), false))
+	<-updates.UpdateCh
+	client := &hardwareListClient{configs: []ptpv2alpha1.HardwareConfig{createTestHardwareConfig("hw", "hardware", "active-profile")}}
+	r := &HardwareConfigReconciler{Client: client, NodeName: "test-node", HardwareConfigHandler: &MockHardwareConfigHandler{}, ConfigUpdate: updates}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{})
+	require.NoError(t, err)
+	require.Len(t, updates.UpdateCh, 1, "initial hardware is included in startup")
+	<-updates.UpdateCh
+	_, err = r.Reconcile(context.Background(), ctrl.Request{})
+	require.NoError(t, err)
+	require.Empty(t, updates.UpdateCh, "unchanged initial hardware must not cause a restart loop")
+	client.configs[0].Spec.Profile.Description = stringPtr("changed")
+	_, err = r.Reconcile(context.Background(), ctrl.Request{})
+	require.NoError(t, err)
+	require.Len(t, updates.UpdateCh, 1, "later hardware changes must request a restart")
+}
+
+func TestRemovingLastHardwareConfigTriggersRestart(t *testing.T) {
+	old := createTestHardwareConfig("old", "hardware", "active-profile")
+	trigger := &MockHardwareConfigRestartTrigger{CurrentProfiles: []string{"ptpconfig_active-profile"}}
+	handler := &MockHardwareConfigHandler{CurrentHardwareConfigs: []ptpv2alpha1.HardwareConfig{old}}
+	r := &HardwareConfigReconciler{
+		Client:                emptyHardwareListClient{},
+		NodeName:              "test-node",
+		HardwareConfigHandler: handler,
+		ConfigUpdate:          trigger,
+		lastAppliedConfigs:    sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{old}),
+	}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, trigger.RestartTriggerCount)
+	assert.Empty(t, handler.CurrentHardwareConfigs)
 }
 
 func TestHardwareConfigReconcilerFields(t *testing.T) {

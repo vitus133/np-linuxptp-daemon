@@ -237,23 +237,6 @@ func (r *HardwareConfigReconciler) reconcileAllConfigs(ctx context.Context) (ctr
 
 		glog.Infof("Successfully updated daemon hardware configuration configs=%d", len(applicableConfigs))
 
-		// Check if changed configs affect active profiles and trigger restart if needed
-		// Reuse the diff computed earlier (no need to recompute)
-		if r.checkIfChangedConfigsAffectActiveProfiles(diff) {
-			// Log the reason for restart
-			if len(oldConfigsForRestartCheck) == 0 {
-				glog.Infof("Initial hardware config application detected (no previous configs). Applying %d config(s) that affect active PTP profiles, triggering restart", len(applicableConfigs))
-			} else {
-				glog.Infof("Hardware config change detected: %s. Changed configs affect active PTP profiles on node %s, triggering restart", changeDescription, r.NodeName)
-			}
-			if err := r.ConfigUpdate.TriggerRestartForHardwareChange(); err != nil {
-				glog.Errorf("Failed to trigger PTP restart for hardware configuration change: %v", err)
-			} else {
-				glog.Infof("Successfully triggered PTP restart due to hardware configuration change")
-			}
-		} else {
-			glog.Infof("Changed hardware configs do not require PTP restart (no active profiles affected)")
-		}
 	} else {
 		glog.Infof("No applicable hardware configurations found for node %s", r.NodeName)
 
@@ -271,6 +254,16 @@ func (r *HardwareConfigReconciler) reconcileAllConfigs(ctx context.Context) (ctr
 
 		// Update last applied configs to empty map on success (protected by reconcileMutex)
 		r.lastAppliedConfigs = make(map[string]ptpv2alpha1.HardwareConfig)
+	}
+	// A removal can affect active profiles just as an addition or modification can.
+	if r.checkIfChangedConfigsAffectActiveProfiles(diff) {
+		if err := r.ConfigUpdate.TriggerRestartForHardwareChange(); err != nil {
+			glog.Errorf("Failed to trigger PTP restart for hardware configuration change: %v", err)
+		} else {
+			glog.Infof("Successfully triggered PTP restart due to hardware configuration change")
+		}
+	} else {
+		glog.Infof("Changed hardware configs do not require PTP restart (no active profiles affected)")
 	}
 
 	if err := r.syncHardwareConfigStatuses(ctx, applicableConfigs); err != nil {

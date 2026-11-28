@@ -3,7 +3,9 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +52,7 @@ func (rt *ReadyTracker) Ready() (bool, string) {
 				notRunning.WriteString(", ")
 			}
 			notRunning.WriteString(proc.Name())
-		} else if !proc.hasCollectedMetrics {
+		} else if !proc.hasCollectedMetrics.Load() {
 			if noMetrics.Len() > 0 {
 				noMetrics.WriteString(", ")
 			}
@@ -117,6 +119,20 @@ func StartReadyServer(bindAddress string, tracker *ReadyTracker) {
 	mux := http.NewServeMux()
 	mux.Handle("/ready", readyHandler{tracker: tracker})
 	mux.Handle("/port-aliases", portAliasesHandler{})
+	if os.Getenv("PTP_SUPERVISED") == "1" {
+		file := os.NewFile(3, "ptp-readiness")
+		listener, err := net.FileListener(file)
+		_ = file.Close()
+		if err != nil {
+			glog.Fatalf("invalid supervisor readiness listener: %v", err)
+		}
+		go func() {
+			if err := http.Serve(listener, mux); err != nil {
+				glog.Errorf("readiness server failed: %v", err)
+			}
+		}()
+		return
+	}
 	go utilwait.Until(func() {
 		err := http.ListenAndServe(bindAddress, mux)
 		if err != nil {

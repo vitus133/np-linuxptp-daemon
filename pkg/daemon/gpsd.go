@@ -202,7 +202,7 @@ func (g *GPSD) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
-	if cmd != nil {
+	if cmd != nil && st != process.Starting {
 		glog.Infof("Sending TERM to PID: %d", cmd.Pid())
 		err := cmd.Signal(syscall.SIGTERM)
 		if err != nil {

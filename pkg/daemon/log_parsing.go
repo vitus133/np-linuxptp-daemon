@@ -70,7 +70,7 @@ func processWithParser(process *ptpProcess, output string) {
 		return
 	}
 
-	process.hasCollectedMetrics = true
+	process.hasCollectedMetrics.Store(true)
 	process.forwardSourceData(metrics, ptpEvent)
 	// Process metrics if available
 	if metrics != nil {

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ type ProcessManager struct {
 	statsIn        <-chan process.EventStats
 	latestStats    process.EventStats // updated only from the processed-snapshot channel
 	processOnce    sync.Once
+	eventsDone     chan struct{}
 	clockMgr       *clockmgr.ClockManager
 	daemon         *Daemon
 }
@@ -50,7 +52,7 @@ func startProcessWithRetry(ctx context.Context, p process.Process, timeout time.
 		select {
 		case <-ctx.Done():
 			glog.Infof("exiting start for %s in profile %s, context cancelled", p.Name(), getProfileName(p.Profile()))
-			return nil
+			return ctx.Err()
 		case <-timeoutCh:
 			return fmt.Errorf("failed to start %s after %d attempts: %s", p.Name(), retryCount, lastErr)
 		default:
@@ -114,7 +116,11 @@ func (pm *ProcessManager) StartProcesses(ctx context.Context) {
 	pm.waitingProcess = pm.getWaitingProcesses()
 
 	pm.processOnce.Do(func() {
-		go pm.processEvents(ctx)
+		pm.eventsDone = make(chan struct{})
+		go func() {
+			defer close(pm.eventsDone)
+			pm.processEvents(ctx)
+		}()
 	})
 }
 
@@ -356,24 +362,29 @@ func sendProcessStatusEvent(ch chan<- event.Event, source event.EventSource, cfg
 	ch <- event.ProcessStatusEvent(source, cfgName, clockType, iface, status)
 }
 
-func (pm *ProcessManager) stopAllProcesses() {
+func (pm *ProcessManager) stopAllProcesses() error {
+	var errs []error
 	for _, p := range pm.process {
 		glog.Infof("stopping process.... %s", p.Name())
 		depProcesses := p.DependentProcesses()
 		for i := len(depProcesses) - 1; i >= 0; i-- {
 			d := depProcesses[i]
 			glog.Infof("Stopping %s", d.Name())
-			d.Stop()
+			if err := d.Stop(); err != nil {
+				errs = append(errs, fmt.Errorf("stop %s: %w", d.Name(), err))
+			}
 		}
 
 		glog.Infof("Stopping %s", p.Name())
-		p.Stop()
+		if err := p.Stop(); err != nil {
+			errs = append(errs, fmt.Errorf("stop %s: %w", p.Name(), err))
+		}
 		if p, ok := p.(*ptpProcess); ok {
 			if p.sourceQualification != nil {
 				p.sourceQualification.close()
 			}
 			p.depProcess = nil
-			p.hasCollectedMetrics = false
+			p.hasCollectedMetrics.Store(false)
 
 			// Cleanup metrics
 			deleteMetrics(p.ifaces, p.haProfile, p.name, p.configName, p.messageTag)
@@ -385,6 +396,7 @@ func (pm *ProcessManager) stopAllProcesses() {
 
 		glog.Infof("Stopped %s", p.Name())
 	}
+	return errors.Join(errs...)
 }
 
 // pendingDelayedStart is true when the process has not been started yet and

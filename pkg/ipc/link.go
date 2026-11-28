@@ -25,6 +25,7 @@ type Link struct {
 	socketPath string
 	dialFn     func(ctx context.Context) (net.Conn, error)
 	cache      *Cache
+	clearPeer  bool
 }
 
 // NewLink creates a Link using the given socket and cache.
@@ -39,6 +40,9 @@ func NewLink(socketPath string, cache *Cache) *Link {
 	}
 }
 
+// ClearPeerOnConnect invalidates state retained by the peer from an earlier process.
+func (l *Link) ClearPeerOnConnect() { l.clearPeer = true }
+
 // Run establishes a connection to the socket, and blocks, waiting on new messages. It will also drain the cache.Out
 // channel writing each message to the socket.
 func (l *Link) Run(ctx context.Context) {
@@ -46,6 +50,13 @@ func (l *Link) Run(ctx context.Context) {
 		conn := l.dial(ctx)
 		if conn == nil {
 			return
+		}
+		if l.clearPeer {
+			if err := l.transmit(conn, Message{Version: Version, Type: TypeCacheClear}); err != nil {
+				_ = conn.Close()
+				continue
+			}
+			l.clearPeer = false
 		}
 		inCh := make(chan Message)
 		go l.scan(ctx, conn, inCh)

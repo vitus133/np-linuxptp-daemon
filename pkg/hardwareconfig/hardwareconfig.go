@@ -306,14 +306,9 @@ func (hcm *HardwareConfigManager) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.H
 		hcm.interfaceResolver.ResolveHardwareConfigInterfaces(hwConfigs)
 	}
 
-	// Detect removed hardwareconfigs before updating
-	removedConfigs := hcm.detectRemovedHardwareConfigs(hwConfigs)
-	if len(removedConfigs) > 0 {
-		glog.Infof("Detected %d removed hardware configs, applying vendor defaults to reset DPLL", len(removedConfigs))
-		if err := hcm.applyVendorDefaultsForRemovedConfigs(removedConfigs); err != nil {
-			glog.Errorf("Failed to apply vendor defaults for removed hardware configs: %v", err)
-			// Continue with update even if defaults application fails
-		}
+	if err := hcm.ResetRemovedHardwareConfigs(hwConfigs); err != nil {
+		glog.Errorf("Failed to apply vendor defaults for removed hardware configs: %v", err)
+		// Continue with update even if defaults application fails
 	}
 
 	// Handle empty configs case - mark as ready immediately
@@ -2144,6 +2139,16 @@ func (hcm *HardwareConfigManager) ReadyHardwareConfigForProfile(name string) boo
 		}
 	}
 	return false
+}
+
+// ResetRemovedHardwareConfigs restores vendor defaults for configurations no longer in use.
+func (hcm *HardwareConfigManager) ResetRemovedHardwareConfigs(newConfigs []ptpv2alpha1.HardwareConfig) error {
+	removed := hcm.detectRemovedHardwareConfigs(newConfigs)
+	if len(removed) == 0 {
+		return nil
+	}
+	glog.Infof("Detected %d removed hardware configs, applying vendor defaults to reset DPLL", len(removed))
+	return hcm.applyVendorDefaultsForRemovedConfigs(removed)
 }
 
 // detectRemovedHardwareConfigs detects which hardwareconfigs were removed by comparing

@@ -1,13 +1,43 @@
 package controller
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/daemon"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 )
+
+type initialPtpClient struct{ client.Client }
+
+func (initialPtpClient) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	list.(*ptpv1.PtpConfigList).Items = nil
+	return nil
+}
+
+func (initialPtpClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if node, ok := obj.(*corev1.Node); ok {
+		node.Name = key.Name
+		return nil
+	}
+	return fmt.Errorf("unexpected get for %T", obj)
+}
+
+func TestInitialPtpReconcileListsConfigs(t *testing.T) {
+	updates := &daemon.LinuxPTPConfUpdate{UpdateCh: make(chan bool, 1)}
+	r := &PtpConfigReconciler{Client: initialPtpClient{}, NodeName: "node", ConfigUpdate: updates}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{})
+	require.NoError(t, err)
+	require.Len(t, updates.UpdateCh, 1)
+}
 
 func TestDoesRecommendationMatch(t *testing.T) {
 	testCases := []struct {

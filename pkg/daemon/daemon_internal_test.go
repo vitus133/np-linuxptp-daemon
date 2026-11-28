@@ -2487,9 +2487,9 @@ func makeReadyTracker(processes []process.Process) *ReadyTracker {
 
 func readyProc(name string, stopped, hasMetrics bool, delayedStart bool) *ptpProcess {
 	p := &ptpProcess{
-		ExecProcess:         ExecProcess{name: name},
-		hasCollectedMetrics: hasMetrics,
+		ExecProcess: ExecProcess{name: name},
 	}
+	p.hasCollectedMetrics.Store(hasMetrics)
 	if stopped {
 		p.state = process.Stopped
 	}

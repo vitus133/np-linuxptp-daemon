@@ -39,6 +39,9 @@ type PtpConfigReconciler struct {
 func (r *PtpConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
 	log.Info("Reconciling PtpConfig", "name", req.Name, "namespace", req.Namespace)
+	if req.Name == "" && req.Namespace == "" {
+		return r.reconcileAllConfigs(ctx)
+	}
 
 	// Get the PtpConfig resource
 	ptpConfig := &ptpv1.PtpConfig{}

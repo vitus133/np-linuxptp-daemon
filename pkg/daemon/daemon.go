@@ -79,7 +79,8 @@ const (
 	// defaultSysOffsetSamples is the number of consecutive phc2sys offset samples
 	// that must breach an OS-clock threshold before the filtered state flips.
 	// Configurable via PtpClockThreshold.sysOffsetSamples.
-	defaultSysOffsetSamples = 10
+	defaultSysOffsetSamples  = 10
+	supervisorReloadExitCode = 75
 )
 
 var (
@@ -157,6 +158,7 @@ type Daemon struct {
 
 	interfaceResolver *ptpnetwork.InterfaceResolver
 	syncStatusMu      sync.Mutex
+	bootstrapDone     chan struct{}
 }
 
 // UpdateHardwareConfig implements controller.HardwareConfigUpdateHandler.
@@ -165,7 +167,51 @@ type Daemon struct {
 // into the running daemon. The daemon forwards the update to its
 // HardwareConfigManager which resolves and caches DPLL/sysfs commands.
 func (dn *Daemon) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.HardwareConfig) error {
+	if dn.ptpUpdate != nil && dn.ptpUpdate.supervised {
+		dn.ptpUpdate.mu.Lock()
+		defer dn.ptpUpdate.mu.Unlock()
+	}
+	// shortcut: hardware updates can reach the old worker before restart; isolate the controller for production.
 	return dn.hardwareConfigManager.UpdateHardwareConfig(hwConfigs)
+}
+
+// PrepareSupervisedHardware resolves hardware against a snapshot of the initial profiles.
+func (dn *Daemon) PrepareSupervisedHardware() {
+	l := dn.ptpUpdate
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dirty = false
+	profiles := make([]ptpv1.PtpProfile, len(l.NodeProfiles))
+	for i := range profiles {
+		l.NodeProfiles[i].DeepCopyInto(&profiles[i])
+	}
+	if dn.interfaceResolver != nil {
+		if err := dn.interfaceResolver.Refresh(); err != nil {
+			glog.Warningf("Failed to refresh interface resolver: %v", err)
+		}
+		for i := range profiles {
+			dn.interfaceResolver.ResolveProfileInterfaces(&profiles[i])
+		}
+	}
+	dn.hardwareConfigManager.SetPtpConfig(&ptpv1.PtpConfig{Spec: ptpv1.PtpConfigSpec{Profile: profiles}})
+}
+
+// StartSupervisedIfStable starts the first run only if nothing changed during reconciliation.
+func (dn *Daemon) StartSupervisedIfStable() (bool, error) {
+	l := dn.ptpUpdate
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.dirty {
+		return false, nil
+	}
+	for len(l.UpdateCh) > 0 {
+		<-l.UpdateCh
+	}
+	if err := dn.applyNodePTPProfiles(); err != nil {
+		return true, err
+	}
+	close(dn.bootstrapDone)
+	return true, nil
 }
 
 // SetGNSSStatusChangedHandler installs a callback for GNSS match status updates.
@@ -304,7 +350,11 @@ func New(
 	}
 	pm.clockMgr.SetHAMetric(PTPHAMetrics)
 	tracker.processManager = pm
-	go ipc.NewLink(ipcSocket, cache).Run(context.TODO())
+	link := ipc.NewLink(ipcSocket, cache)
+	if ptpUpdate.supervised {
+		link.ClearPeerOnConnect()
+	}
+	go link.Run(context.TODO())
 
 	// Initialize fsnotify watcher for sa_file change detection
 	saFileWatch, err := fsnotify.NewWatcher()
@@ -345,6 +395,9 @@ func New(
 		saFileWatcher:        saFileWatch,
 	}
 	dn.hardwareConfigManager = hardwareconfig.NewHardwareConfigManager(kubeClient, namespace, dn.interfaceResolver)
+	if ptpUpdate.supervised {
+		dn.bootstrapDone = make(chan struct{})
+	}
 	pm.daemon = dn
 	return dn
 }
@@ -353,15 +406,25 @@ func New(
 // This function handles two types of configuration changes:
 // 1. PtpConfig changes (via ConfigMap) - triggers UpdateCh
 // 2. Authentication file changes (via Secret) - triggers fsnotify events (instant detection)
-// Both trigger applyNodePTPProfiles() which restarts PTP processes WITHOUT restarting the pod
-func (dn *Daemon) Run(ctx context.Context) {
+// Supervised runs return the reload exit code after stopping their processes.
+func (dn *Daemon) Run(ctx context.Context) int {
 	glog.Info("Daemon Run() started, waiting for configuration updates...")
-	go dn.processManager.clockMgr.ProcessEvents(ctx)
+	clockDone := make(chan struct{})
+	clockCtx := ctx
+	if dn.ptpUpdate.supervised {
+		clockCtx = dn.ctx
+	}
+	go func() {
+		defer close(clockDone)
+		dn.processManager.clockMgr.ProcessEvents(clockCtx)
+	}()
 
 	// Watch for clock-state transitions and write NodePtpDevice.status.sync.
 	// Status is otherwise updated after applyNodePTPProfiles. The goroutine
 	// exits when dn.stopCh is closed.
+	statusDone := make(chan struct{})
 	go func() {
+		defer close(statusDone)
 		syncStatusCh := dn.processManager.clockMgr.SyncStatusUpdateCh()
 		for {
 			select {
@@ -371,6 +434,8 @@ func (dn *Daemon) Run(ctx context.Context) {
 				}
 				dn.runSyncStatusUpdate()
 			case <-dn.stopCh:
+				return
+			case <-dn.ctx.Done():
 				return
 			}
 		}
@@ -388,11 +453,33 @@ func (dn *Daemon) Run(ctx context.Context) {
 		glog.Warning("fsnotify unavailable, sa_file change detection disabled")
 	}
 
+	if dn.ptpUpdate.supervised {
+		select {
+		case <-dn.bootstrapDone:
+		case <-dn.stopCh:
+			if err := dn.stopSupervised(clockDone, statusDone); err != nil {
+				glog.Error(err)
+				return 1
+			}
+			return 0
+		}
+	}
+
 	for {
 		select {
 		case <-dn.ptpUpdate.UpdateCh:
 			glog.Info("Received configuration update signal via UpdateCh")
+			if dn.ptpUpdate.supervised {
+				dn.readyTracker.setConfig(false)
+				if err := dn.stopSupervised(clockDone, statusDone); err != nil {
+					glog.Error(err)
+					return 1
+				}
+				return supervisorReloadExitCode
+			}
+			dn.ptpUpdate.mu.Lock()
 			err := dn.applyNodePTPProfiles()
+			dn.ptpUpdate.mu.Unlock()
 			if err != nil {
 				glog.Errorf("linuxPTP apply node profile failed: %v", err)
 			}
@@ -439,12 +526,77 @@ func (dn *Daemon) Run(ctx context.Context) {
 			}
 			glog.Errorf("fsnotify watcher error: %v", err)
 		case <-dn.stopCh:
-			dn.cancel()
-			dn.processManager.stopAllProcesses()
+			if dn.ptpUpdate.supervised {
+				if err := dn.stopSupervised(clockDone, statusDone); err != nil {
+					glog.Error(err)
+					return 1
+				}
+			} else {
+				dn.cancel()
+				_ = dn.processManager.stopAllProcesses()
+			}
 			glog.Infof("linuxPTP stop signal received, existing..")
-			return
+			return 0
 		}
 	}
+}
+
+func (dn *Daemon) stopSupervised(clockDone, statusDone <-chan struct{}) error {
+	done := make(chan error, 1)
+	go func() { done <- dn.stopSupervisedProcesses(clockDone, statusDone) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("timed out stopping PTP processes")
+	}
+}
+
+func (dn *Daemon) stopSupervisedProcesses(clockDone, statusDone <-chan struct{}) error {
+	dn.cancel()
+	pm := dn.processManager
+	drainDone := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-pm.eventsIn:
+			case <-drainDone:
+				return
+			}
+		}
+	}()
+	defer close(drainDone)
+	if pm.eventsDone != nil {
+		<-pm.eventsDone
+	}
+	<-clockDone
+	<-statusDone
+	if err := pm.stopAllProcesses(); err != nil {
+		return err
+	}
+	for _, proc := range pm.process {
+		if p, ok := proc.(interface{ wait() }); ok {
+			p.wait()
+		}
+	}
+	return dn.resetRemovedHardware()
+}
+
+func (dn *Daemon) resetRemovedHardware() error {
+	l := dn.ptpUpdate
+	l.mu.Lock()
+	configs := dn.hardwareConfigManager.CloneHardwareConfigs()
+	var active []ptpv2alpha1.HardwareConfig
+	for _, cfg := range configs {
+		for _, profile := range l.NodeProfiles {
+			if profile.Name != nil && hardwareconfig.ProfileNamesMatch(*profile.Name, cfg.Spec.RelatedPtpProfileName) {
+				active = append(active, cfg)
+				break
+			}
+		}
+	}
+	l.mu.Unlock()
+	return dn.hardwareConfigManager.ResetRemovedHardwareConfigs(active)
 }
 
 func printWhenNotNil(p interface{}, description string) {
@@ -649,44 +801,24 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 
 	glog.Infof("in applyNodePTPProfiles - starting to apply %d node profiles", len(dn.ptpUpdate.NodeProfiles))
 
-	// Suppress T-BC FSM updates during teardown/restart so in-flight DPLL
-	// events after ts2phc Reset cannot emit LOCKED→HOLDOVER / T-BC-STATUS s1.
-	// Also skip NodePtpDevice status writes until apply finishes.
-	if dn.processManager != nil && dn.processManager.clockMgr != nil {
-		defer dn.processManager.clockMgr.SetApplying(false)
-		dn.syncStatusMu.Lock()
-		dn.processManager.clockMgr.SetApplying(true)
-		dn.syncStatusMu.Unlock()
+	if !dn.ptpUpdate.supervised {
+		// Suppress teardown events while the existing in-process state is replaced.
+		if dn.processManager != nil && dn.processManager.clockMgr != nil {
+			defer dn.processManager.clockMgr.SetApplying(false)
+			dn.syncStatusMu.Lock()
+			dn.processManager.clockMgr.SetApplying(true)
+			dn.syncStatusMu.Unlock()
+		}
+		if err := dn.processManager.stopAllProcesses(); err != nil {
+			return fmt.Errorf("failed to stop PTP processes: %w", err)
+		}
+		dn.processManager.process = nil
+		dn.processManager.clockMgr.RemoveAllClocks()
+		alias.ClearAliases()
+		Threshold.Reset()
+		// Config names are reused, so interface mappings cannot survive an apply.
+		InitializeOffsetMaps()
 	}
-
-	dn.processManager.stopAllProcesses()
-	// All process should have been stopped,
-	// clear process in process manager.
-	// Assigning processManager.process to nil releases
-	// the underlying slice to the garbage
-	// collector (assuming there are no other
-	// references).
-	dn.processManager.process = nil
-	dn.processManager.clockMgr.RemoveAllClocks()
-
-	// Purge the alias store so stale interface→PHC mappings from a previous
-	// config application do not persist. All interfaces will be re-registered
-	// by RenderPtp4lConf (and getInterfacesFromHardwareConfig) below before
-	// any event processing restarts.
-	alias.ClearAliases()
-
-	// Drop stale openshift_ptp_threshold series; each profile re-sets its own
-	// in applyNodePtpProfile below, so removed profiles do not linger.
-	Threshold.Reset()
-
-	// Reset the offset-resolution maps. They are keyed by ptp4l config name,
-	// which restarts at ptp4l.0.config on every apply, so without this a new
-	// profile inherits the superseded profile's slaveIface/masterOffsetIface.
-	// ptp4l emits "master offset" lines during UNCALIBRATED (before the SLAVE
-	// transition), and those would resolve to the old follower interface,
-	// poisoning the new BC/OC clock's leading interface so clock_state is emitted
-	// for the wrong iface and never for the new follower.
-	InitializeOffsetMaps()
 
 	// All configs will be rebuild, and sockets recreated, so they can all be deleted
 	_ = dn.cleanupTempFiles()

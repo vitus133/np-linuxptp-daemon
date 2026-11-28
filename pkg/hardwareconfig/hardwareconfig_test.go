@@ -1,6 +1,7 @@
 package hardwareconfig
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,17 @@ import (
 func newHardwareConfigManagerForTests() *HardwareConfigManager {
 	fakeClient := fake.NewClientset()
 	return NewHardwareConfigManager(fakeClient, "default", nil)
+}
+
+func TestResetRemovedHardwareConfigs(t *testing.T) {
+	hcm := newHardwareConfigManagerForTests()
+	old := ptpv2alpha1.HardwareConfig{ObjectMeta: metav1.ObjectMeta{Name: "old"}}
+	hcm.hardwareConfigs = []enrichedHardwareConfig{{HardwareConfig: old}}
+	errPins := errors.New("pin lookup")
+	SetDpllPinsGetter(func() (*PinCache, error) { return nil, errPins })
+	t.Cleanup(ResetDpllPinsGetter)
+	require.NoError(t, hcm.ResetRemovedHardwareConfigs([]ptpv2alpha1.HardwareConfig{old}))
+	require.ErrorIs(t, hcm.ResetRemovedHardwareConfigs(nil), errPins)
 }
 
 func TestApplyHardwareConfigsForProfile(t *testing.T) {
