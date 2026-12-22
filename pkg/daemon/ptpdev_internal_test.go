@@ -12,6 +12,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/config"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/hardwareconfig"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 	ptpclient "github.com/k8snetworkplumbingwg/ptp-operator/pkg/client/clientset/versioned"
@@ -355,6 +356,25 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, ready.Status)
 			assert.Equal(t, reasonProcessesDown, ready.Reason)
 		}
+	})
+
+	t.Run("clears a stale oscillator model when discovery has no result", func(t *testing.T) {
+		device := newTestNodePtpDevice(nil, nil)
+		device.Status.OscillatorModel = "OX-2211-EAE-5000-10M0000000"
+		fake := &nodePtpDeviceFake{device: device}
+		dn := &Daemon{
+			ctx:                   t.Context(),
+			nodeName:              testNodeName,
+			ptpClient:             newTestPTPClient(t, fake),
+			processManager:        &ProcessManager{},
+			hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, PtpNamespace, nil),
+		}
+
+		dn.runSyncStatusUpdate()
+
+		updated := fake.updated()
+		require.NotNil(t, updated)
+		assert.Empty(t, updated.Status.OscillatorModel)
 	})
 
 	t.Run("returns on Get failure without updating", func(t *testing.T) {

@@ -178,8 +178,8 @@ func RunDeviceStatusUpdate(ptpClient *ptpclient.Clientset, nodeName string, hwco
 	runDeviceStatusUpdate(ptpClient, nodeName, hwconfigs)
 }
 
-// runSyncStatusUpdate writes non-metrics PTP status into NodePtpDevice.status.sync
-// and the Ready condition. Triggered after apply and on clock-state transitions.
+// runSyncStatusUpdate writes the sync status, oscillator model, and Ready
+// condition to NodePtpDevice after apply and on clock-state transitions.
 // Writes are skipped while applyNodePTPProfiles is in progress unless force is set.
 func (dn *Daemon) runSyncStatusUpdate() {
 	dn.doSyncStatusUpdate(false)
@@ -275,6 +275,9 @@ func (dn *Daemon) doSyncStatusUpdate(force bool) {
 
 		ptpDev.Status.Sync = &ptpv1.SyncStatus{
 			Profiles: profiles,
+		}
+		if dn.hardwareConfigManager != nil {
+			ptpDev.Status.OscillatorModel = dn.hardwareConfigManager.GetOscillatorInfo().Model
 		}
 
 		setCondition(&ptpDev.Status.Conditions, metav1.Condition{
